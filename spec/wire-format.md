@@ -1,8 +1,12 @@
 # KaspaDWM Wire Format Specification
 
-**Draft v0.1 — normative companion to `whitepaper.md` §4.**
+**Draft v0.3 — normative companion to `whitepaper.md` §4.**
 
-*2026-07-28. Defines the byte-level encoding of every DWM-lane protocol message:
+*2026-07-28; v0.2 2026-07-29 adds the `BEACON` message type (0x0D), propagating
+the whitepaper §7.7 decision that Drand pulses are in-lane protocol data; v0.3
+same day applies the whitepaper v1.0 review pass (§6.7 decryption trigger
+restated as in-lane pulse acceptance).
+Defines the byte-level encoding of every DWM-lane protocol message:
 the envelope, signing rules and digests, canonical-encoding rules, per-message
 body layouts, and size/fee budgets. Grounded against post-Toccata rusty-kaspa
 (`notes/kaspa-l1-facts.md`, `notes/kaspa-covenant-facts.md`). The semantic rules
@@ -179,6 +183,7 @@ transaction of their own. Three mechanisms make this useless:
 | `0x0A` | `SETTLE` | builder hotkey | yes — the treasury settle spend |
 | `0x0B` | `HOTKEY_SWAP` | coldkey | no |
 | `0x0C` | `TOKEN_TRANSFER` | holder coldkey | no |
+| `0x0D` | `BEACON` | any key | no |
 
 `0x00` and `0x80–0xFF` are reserved. Adding a message type is a Kernel-version
 upgrade (§8); an unknown `msg_type` is skipped.
@@ -297,7 +302,7 @@ script enforces the wait before funds move.
 Hotkey-signed. For `scheme = 1`, `commit` is the tlock ciphertext (TinyBLS381
 against the protocol Drand beacon, Subtensor CRv3 construction) of the §6.13
 canonical weights encoding; the Kernel decrypts deterministically once round
-`drand_round` publishes. For `scheme = 0`,
+`drand_round`'s pulse is accepted in-lane (`BEACON`, §6.15). For `scheme = 0`,
 `commit = Blake2b-256(key = "KDWM/1/WCommit", data = salt ‖ weights)` and a
 matching `WEIGHT_REVEAL` must follow within the marketplace's reveal window.
 
@@ -388,6 +393,30 @@ An odd node at any level is **promoted unchanged** (no duplication — avoids th
 Bitcoin CVE-2012-2459 ambiguity class). `recipient_spk` is the full versioned
 scriptPubKey the settlement output must pay.
 
+### 6.15 `BEACON` (0x0D) — body = 56 B
+
+| Field | Size |
+|---|---|
+| `round` (u64) | 8 |
+| `pulse_sig` (BLS12-381 G1 signature) | 48 |
+
+Carries one Drand pulse into the lane (whitepaper §7.7): scheme-1 commit
+decryption consumes *only* pulses accepted in-lane, so beacon availability is
+a consensus fact rather than a per-indexer observation, and replay never
+fetches anything off-chain.
+
+- `mkt_id` MUST be **32 zero bytes** — pulses are protocol-scoped (one beacon
+  for all marketplaces, §6.1); a nonzero `mkt_id` skips the message. This is
+  the one message type whose `mkt_id` names no marketplace; the signer's nonce
+  scope is (signer, zero-mkt) per §4, unchanged.
+- **Any key may sign the envelope**, registered or not — the envelope
+  signature only attributes the poster and anchors replay protection.
+  Authenticity lives in the body: the Kernel verifies `pulse_sig` against the
+  pinned Quicknet beacon key for `round` (Kernel spec §1) and records the
+  first valid pulse per round; duplicates and invalid signatures are skipped.
+- Whoever posted a scheme-1 `WEIGHT_COMMIT` has the natural incentive to post
+  the pulse its maturation needs; anyone else may do so too.
+
 ## 7. Validation pipeline (deterministic skip semantics)
 
 For each accepted lane transaction, in canonical order:
@@ -445,6 +474,7 @@ schnorr). Fee estimates use the measured post-Toccata calibration
 | `SETTLE` (per chunk) | 42 B | +194 B on settle tx | marginal |
 | `HOTKEY_SWAP` | 64 B | 216 B | ~0.002 |
 | `TOKEN_TRANSFER` | 40 B | 192 B | ~0.002 |
+| `BEACON` | 56 B | 208 B | ~0.002 |
 
 Worst case (4 KB weight commit at the body cap): ~0.006 KAS. The whitepaper's
 §8.6 estimate of ~0.1 KAS fixed per-epoch overhead for a 16-evaluator

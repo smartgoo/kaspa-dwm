@@ -1,12 +1,14 @@
 # KaspaDWM: Digital Work Marketplaces on Kaspa
 
-**Draft v0.5 — Architecture, Component Interactions, Economics, and Covenant
-Constructions**
+**v1.0 — Architecture, Component Interactions, Economics, Covenant
+Constructions, and Threat Model**
 
-*2026-07-28. Grounded against rusty-kaspa v2.0.1+ (post-Toccata: KIP-16/17/20/21) and
+*v1.0, 2026-07-29. Grounded against rusty-kaspa v2.0.1+ (post-Toccata: KIP-16/17/20/21) and
 the current opentensor/subtensor tree. Companion notes: `notes/kaspa-l1-facts.md`,
 `notes/architecture-mapping.md`, `notes/kaspa-covenant-facts.md`. Normative
-companion spec: `spec/wire-format.md` (byte-level message encoding).*
+companion specs: `spec/wire-format.md` (byte-level message encoding) and
+`spec/kernel.md` (state schema, apply() semantics, epoch pipeline, parameter
+registry).*
 
 ---
 
@@ -252,13 +254,16 @@ extrinsic failure); each message is applied atomically or not at all.
 | `ENDPOINT` | `serve_axon(_tls)` | URI/ip+port, protocol version, TLS cert hash | fee only; rate-limited |
 | `STAKE_BOND` / `STAKE_UNBOND` | `add_stake` / `remove_stake` | evaluator hotkey, marketplace id | KAS moved into/out of a timelocked stake vault (covenant); unbonding delay script-enforced |
 | `WEIGHT_COMMIT` | `commit_timelocked_weights` | timelock-encrypted weight vector (Drand round R) or hash commit | fee only (~0.003 KAS); the real spam bound |
-| `WEIGHT_REVEAL` | `reveal_weights` | plaintext weights + salt (hash-commit path only; timelocked commits open automatically when round R publishes) | fee only |
+| `WEIGHT_REVEAL` | `reveal_weights` | plaintext weights + salt (hash-commit path only; timelocked commits open automatically once round R's pulse is posted in-lane, §7.7) | fee only |
 | `CKPT` | (none) | Kernel state root at epoch E, indexer signature | posted by staked checkpoint nodes; optionally accompanied by a ZK receipt |
 | `SETTLE` | emission transfer | epoch id, allocation Merkle root | batched KAS payout from marketplace treasury matching the Kernel's allocation for epoch E |
 
 The byte-level encoding — envelope layout, signing digests, canonical-encoding
 rules, per-message body layouts, replay protection, and size/fee budgets — is
-specified normatively in `spec/wire-format.md`. Three details worth noting:
+specified normatively in `spec/wire-format.md`. (The table sketches the core
+loop; the normative registry holds 13 types, adding `HOTKEY_SWAP`,
+`TOKEN_TRANSFER` for overlay tokens (§8.5), and `BEACON` for in-lane Drand
+pulses (§7.7).) Three details worth noting:
 
 - **Signing is Kaspa-native and script-verifiable** (resolving the key-scheme
   question). Coldkeys and hotkeys are both ordinary secp256k1 Schnorr keys
@@ -275,8 +280,9 @@ specified normatively in `spec/wire-format.md`. Three details worth noting:
   weight vectors to a future Drand beacon round; the chain decrypts after the round
   publishes. Decryption is deterministic and publicly verifiable given the beacon
   signature — no execution privilege involved — so the Kernel does exactly what the
-  pallet does: hold ciphertexts, and at the reveal epoch, decrypt with the published
-  pulse and apply. Weight-copy resistance carries over unchanged.
+  pallet does: hold ciphertexts, and at the reveal epoch, decrypt with the pulse —
+  posted in-lane as a `BEACON` message (§7.7) — and apply. Weight-copy resistance
+  carries over unchanged.
 - **Fees replace `Pays::No` + rate-limit extensions.** Every message costs a real
   fee, so spam is economically bounded by construction; the Kernel additionally
   ports Subtensor's per-key rate limits (weights-set rate limit, serving rate limit)
@@ -290,7 +296,12 @@ The Kernel is the direct port of the replayable majority of Subtensor, specified
 a deterministic state machine. Its state (per marketplace) mirrors the metagraph:
 slot table (UID ↔ hotkey, registration block), endpoints, stake ledger (derived from
 on-chain vault UTXOs), active flags, permits, weight matrix, bonds matrix, and the
-per-epoch outputs (consensus, incentive, dividends, allocations).
+per-epoch outputs (consensus, incentive, dividends, allocations). The normative
+definition — input event stream (messages + covenant UTXO facts + epoch boundary
+events, one total order), full state schema and state-root construction,
+per-message apply/skip rules, the twelve-step epoch pipeline with explicit
+iteration orders, and the marketplace parameter registry — is
+`spec/kernel.md`.
 
 ### 5.1 Epoch mathematics — ported, not reinvented
 
@@ -310,7 +321,8 @@ arithmetic:
 7. **Bonds & dividends** — EMA bonds matrix (with optional liquid-alpha per-pair
    rates); dividends ∝ bonds · incentive, scaled by active stake.
 8. **Allocation** — the epoch reward pool (§8) is divided between workers
-   (∝ incentive) and evaluators (∝ dividends), with the owner share taken upstream.
+   (∝ incentive) and evaluators (∝ dividends), with the owner and infra shares
+   taken upstream (§8.3).
 
 The specification pins the exact fixed-point formats (I32F32/I64F64), saturation
 behavior, and iteration orders — the one subtlety the port must own, since Substrate
@@ -451,11 +463,19 @@ cross-indexer agreement, and — at the top assurance tier — a ZK receipt (§7
 
 ---
 
-## 7. Trust model: the verification ladder
+## 7. Trust and threat model
 
 Bittensor's state is authoritative because a permissioned chain executed it.
-KaspaDWM's state is authoritative because anyone can recompute it — with three
-escalating assurance levels:
+KaspaDWM's state is authoritative because anyone can recompute it. §7.1 gives
+the three-level assurance ladder that makes recomputation trustworthy; the rest
+of the section is the threat model: what can be attacked, by whom, what bounds
+the damage, and what remains honestly open. Three decisions are made here and
+propagate to the specs: settlement is **finality-gated** (§7.3), every protocol
+covenant spend **rides the DWM lane** so the whole input stream sits under one
+consensus commitment (§7.6), and Drand pulses become **in-lane protocol data**
+so beacon availability can never fork the Kernel (§7.7).
+
+### 7.1 The verification ladder
 
 **Level 0 — Replay.** Run an indexer. Kernel determinism (P3) guarantees bit-exact
 agreement with every other correct indexer. Trust assumption: your own software.
@@ -482,19 +502,251 @@ settlement. (Level 2 is the roadmap target; Levels 0–1 are the launch posture.
 Note `OpChainblockSeqCommit` reaches back 12 h, so proofs must be posted promptly
 or anchor to an intermediate checkpoint chain.)
 
-**Data availability.** Kaspa prunes at ~30 h. Indexers either run archival nodes
-(~10–20 GB/month) or persist acceptance data continuously. Because the lane hash
-chain is header-committed from genesis of the lane, an archival indexer's claimed
-history is verifiable against any retained header — pruning limits *who stores*
-history, not *whether it can be trusted*.
+### 7.2 Assets and adversaries
 
-**Inherited, honestly.** Yuma substitutes agreement for verification, so KaspaDWM
-inherits Bittensor's weight-copying incentive problem and its mitigations
-(commit-reveal, liquid alpha) in unchanged form; marketplaces still need
-reproducible scoring rubrics; gateway centralization at the point of consumption is
-unchanged. What KaspaDWM removes is the trust in a permissioned base layer and in
-unverifiable indexer assertions — not the game-theoretic limits of scoring by
-consensus.
+Security statements are per-asset, and deliberately quantified:
+
+| Asset | Protected by | Worst case, and its bound |
+|---|---|---|
+| Bonded stake (vaults, §9.2) | Staker-key-only spend branches; script-enforced unbond delay | Coldkey theft (full loss after the delay). Where the slash branch is enabled: quorum seizure — but proceeds flow to the treasury, never to the quorum |
+| Sponsor stream principal (§9.3) | No cancellation branch; releases spendable only into the treasury covenant | None short of script bugs — not even the sponsor can redirect it |
+| Treasury pool + accrued allocations (§9.4) | Settle gate: checkpoint quorum (Levels 0–1) → ZK proof (Level 2) | Colluding quorum signs a false settlement — bounded by the treasury balance at signing ≈ one settlement cadence of pool flow (§7.4); never the sponsor principal |
+| Registration deposits (§9.6) | Registrant-only spend after a CLTV horizon | Coldkey theft |
+| Metagraph correctness | Yuma median/clipping; parameter bounds, rate limits, freeze window; determinism + CKPT cross-checks | Stake-majority evaluator cartel steers incentive (inherited, §7.8); an owner can degrade but not confiscate |
+| Liveness | Fees, rate limits, permissionless PoW inclusion; in-lane beacon data; funded archives | Quorum strike freezes settlement (escape hatch, §7.4); Drand halt drops affected commits, never stalls the Kernel (§7.7) |
+
+Adversary classes considered: rational insiders (evaluator cartels, weight
+copiers), a malicious or negligent owner, a colluding checkpoint quorum,
+external attackers (spam, censorship, reorgs), key thieves, and infrastructure
+failures (beacon outage, archive loss). The recurring pattern: **irreversible
+value movement is script-gated; everything else is recomputable and legible;
+every trust grant is named, bounded in KAS, and scheduled to shrink.** §7.8
+closes with the full residual-trust ledger.
+
+### 7.3 Reorgs and settlement finality
+
+Kaspa's virtual selected chain can reorganize up to the finality depth
+(432,000 blocks ≈ 12 h). The Kernel side is settled by construction
+(`spec/kernel.md` §2): state is a pure function of the *current* selected
+chain, so a reorg means recomputation, never corruption — messages are bound
+to their carrying transactions and nonces re-validate deterministically, so no
+replay hazard appears. What a reorg *can* change until its window closes:
+which messages are accepted and in what order, which block crosses an epoch
+boundary — and therefore every provisional epoch output downstream.
+
+The only acts the protocol cannot recompute are on-chain value movements. The
+policy question left open in earlier drafts — settle fast with quantified
+reorg risk, or wait — is resolved:
+
+**Decision: settlement is finality-gated.** A `SETTLE` for epoch range
+`[a, b]` is signed (Levels 0–1) or proven-and-posted (Level 2) only once the
+chain block that closed epoch `b` is at least the finality depth below the
+virtual tip. The cost is a ≤ 12 h payout lag on allocations the ≥ 1 KAS
+accrual threshold already batches across epochs (§8.6) — with hourly epochs,
+latency is dominated by accrual, not finality. The benefit is categorical: a
+settlement executes only against an allocation root that can no longer change,
+so a divergence fact (`spec/kernel.md` §4.10) can never arise innocently —
+observed divergence *is* evidence of quorum misbehavior or a software fault,
+which is exactly what makes it a usable alarm. Buyers or gateways wanting
+instant worker payment can extend off-protocol credit; the protocol's own
+settlement does not race finality.
+
+The same logic times checkpoints. A `CKPT` is one-shot per (epoch, hotkey),
+and infra-share eligibility requires the posted root to match the root the
+settlement executes against — so posting before finality risks a reorg turning
+an honest root stale and forfeiting that epoch's infra share. Prudent
+operators post after finality; the incentive enforces the policy with no
+protocol rule needed. Fast cross-indexer agreement inside the finality window
+happens off-chain (API/gossip comparison of provisional roots); the on-chain
+`CKPT` is the durable, settlement-grade record.
+
+Reorgs deeper than finality are a Kaspa consensus failure; KaspaDWM inherits
+the base layer's security assumption there and adds no machinery of its own.
+
+### 7.4 The checkpoint quorum
+
+At Levels 0–1 the quorum is where trust concentrates, so its powers are worth
+stating exactly. A colluding m-of-n **can**: sign a settlement whose outputs
+do not match the Kernel's allocation (theft from the treasury); refuse to sign
+(freeze the pool); and, where a marketplace enables the slash branch, seize
+honest vaults **into the treasury** — griefing, not profit, since the branch
+pays the treasury and theft would still require the second step of a false
+settlement. It **cannot**: touch vault or deposit principal directly, redirect
+or accelerate sponsor-stream releases, alter history (KIP-21), forge state
+(replay), or hide any of the above — every quorum action is a public
+transaction checked by every indexer within seconds.
+
+**Value at risk.** What a defecting quorum can steal is the treasury balance
+at signing: roughly one settlement cadence of pool flow plus sub-threshold
+accrual dust. Undisbursed sponsor principal is *not* reachable — streams
+release on schedule into the treasury and nowhere else. The exposure is
+therefore tunable: settle often, keep the treasury thin.
+
+**Rational security.** Theft is one-shot and detected immediately; honesty
+pays the infra share (§8.3) — a perpetuity on the marketplace's entire future
+pool flow — plus stake and the operators' named reputations. Security scales
+the right way: the more valuable the flow, the more the future income stream
+is worth relative to the one-shot. The residual is the endgame case (a dying
+marketplace's last pools), which wind-down settlement keeps small.
+
+**Formation at launch.** The quorum is declared in `MKT_CREATE`: named
+operator keys, m-of-n with n ≤ 15 (the standardness bound, §9.2). This is
+deliberately legible: the Levels 0–1 trust statement is *"a majority of these named
+operators will not conspire to steal a bounded, visible amount."* A
+marketplace whose declared quorum is opaque or owner-concentrated is
+advertising its trust model; the credible-neutrality pitch (§8.4.3) depends on
+recognizable independent operators, and the market can price the difference.
+
+**Liveness.** A quorum strike freezes the pool. The escape hatch is a
+long-CLTV fallback branch, and its design is a per-marketplace choice with a
+named trade-off: an owner-recovery branch means the owner can retrieve a
+frozen pool after the delay — and also means accrued-but-unsettled balances
+are exposed to the owner at that horizon. Whichever choice is made is visible
+in the treasury script before anyone deposits.
+
+**Rotation.** Quorum keys are baked into the treasury script, but covenant
+continuation permits a rotation branch (§9.4 branch C): the current quorum
+authorizes a successor scriptPubKey carrying new keys, while the covenant id —
+the marketplace's identity — survives unchanged.
+
+**Evolution.** As dividends and the infra share attract real stake (§8.4.4),
+the declared set gives way to stake-weighted selection from the hotkeys with
+matching `CKPT` records — the mechanism is the remaining open part of
+problem 2 (§11). At Level 2 the quorum leaves the settlement path entirely and
+survives only as the escape hatch.
+
+### 7.5 Slashing
+
+What can be slashed is determined by what can be proven, and the protocol is
+strict about the difference:
+
+| Offense | Evidence | Objectively provable |
+|---|---|---|
+| `CKPT` equivocation — two signed roots for the same (epoch, hotkey) | Two BIP-340 signatures over the wire digest; script-checkable via `OpCheckSigFromStack` | Today (Level 0) |
+| Wrong `CKPT` root, post-finality | The signed root plus a ZK proof of the correct one | Level 2 |
+| Settlement signature over a non-matching allocation | The settlement transaction itself; attribution = its m signers | Subjective at Levels 0–1 (replay shows the mismatch); moot at Level 2 (the script refuses the spend) |
+| Lazy scoring, bad weights, weight-copying | — | Never slashable, by design: subjective quality is priced by Yuma (clipping, bonds, liquid alpha), not policed by slashing |
+
+Execution at Levels 0–1 is the vault's branch C (§9.2): an m-of-n quorum
+spend into the treasury, i.e. a governance action by named operators, made
+legible by an evidence norm — a slash spend SHOULD carry the evidence bundle
+(e.g. the two equivocating signed messages) in its payload, on the same lane
+as everything else. Launch slashing is intentionally modest (§8.4.4):
+reputational + stake-at-risk, sized to the shallow bonded capital of a young
+marketplace. Level 2 upgrades the two provable offenses into proof-gated
+spends: the script verifies the evidence itself, and slashing becomes as
+objective as settlement. Note the Kernel records only the *first* `CKPT` per
+(epoch, hotkey); equivocation evidence is wire-level — the second message is
+skipped by the Kernel but its signature exists and convicts.
+
+### 7.6 Data availability
+
+Kaspa prunes at ~30 h, so the protocol must own its history. The Kernel's
+inputs are (a) lane messages, (b) value facts on recognized covenants,
+(c) beacon pulses, (d) headers to verify against. (a) is KIP-21-committed by
+construction. (b) and (c) motivate two design rules adopted here:
+
+**Rule 1 — everything rides the lane.** Every spend branch of every protocol
+covenant additionally asserts, via lane introspection, that the spending
+transaction carries the DWM lane id — and value-bearing protocol transactions
+(deposits, releases, exits, settlements) are lane transactions. The Kernel's
+*entire* input stream — messages and value facts alike — then sits under the
+single per-lane hash chain in every header: one commitment covers everything,
+and the Level-2 guest needs only lane data. (Folded into §9.1 and propagated
+to the specs: `spec/kernel.md` §2 lane-membership rule, §4.14.)
+
+**Rule 2 — pulses are protocol data** (§7.7): Drand round signatures enter as
+in-lane `BEACON` messages, making decryption inputs part of the committed
+sequence too.
+
+The consequence is a clean integrity/liveness split: because the lane chain is
+header-committed from the lane's genesis, *any* archive's claimed history is
+verifiable against *any* retained header — withholding is a liveness attack,
+forgery is impossible, and pruning limits who stores history, not whether it
+can be trusted. The liveness side is cheap to defend: a 16-evaluator hourly
+marketplace produces tens of KB per epoch — well under 1 GB/year — so even a
+hundred active marketplaces fit on hobby hardware, and the infra share (§8.3)
+pays for redundant independent archives as a funded line item rather than
+volunteer work.
+
+Bootstrapping states the trade honestly: replaying full history is trustless;
+bootstrapping from a snapshot trusts the `CKPT` roots the snapshot is verified
+against. Archives keep the trustless path alive — which is precisely what the
+infra share buys. Finally, the 12 h lane keep-alive re-anchor is a non-issue
+for any live marketplace (epoch traffic dwarfs it); a fully idle protocol
+needs one heartbeat message per 12 h, from anyone.
+
+### 7.7 The beacon dependency
+
+Safety is unconditional: pulses verify against the pinned Quicknet key
+(`spec/kernel.md` §1); a forged pulse fails BLS verification and decrypts
+nothing.
+
+The subtle hazard is determinism, not forgery. If "the pulse is available"
+were part of the state-transition rule, an indexer running live through a
+beacon outage and an indexer replaying later — pulse in hand — would compute
+different states: a consistency fork caused by a liveness event. The
+resolution adopted (`spec/kernel.md` §4.13 and §5.2 step 0; wire-format
+§6.15, `msg_type 0x0D`): **decryption consumes only pulses posted in the
+lane.** Anyone may post a `BEACON` message (56-byte body — round number plus
+the 48-byte G1 signature — in a standard envelope, a 208-byte payload;
+whoever posted a scheme-1 commit has the incentive). A
+commit decrypts at a boundary iff its round's pulse was accepted in-lane
+before that boundary; a commit whose reveal window expires without an in-lane
+pulse is dropped — everywhere, identically. Replay needs no external fetch,
+the DA story (§7.6) absorbs the beacon, and a Drand halt degrades to dropped
+commits and the scheme-0 hash-commit fallback — never a stall, never a fork.
+A Drand key or scheme change is handled as a `KERNEL_VERSION` upgrade
+(`spec/kernel.md` §8).
+
+### 7.8 Inherited and residual risks
+
+**Weight-copying.** Yuma substitutes agreement for verification, so KaspaDWM
+inherits Bittensor's weight-copying incentive gap and its mitigations —
+timelock commit-reveal and liquid alpha — in unchanged form. Two deltas, one
+each way: the open lane makes copier-detection analytics easier than on
+Bittensor; and the evaluator's income here includes gateway margin (§8.4.2),
+which copying cannot earn — that shifts the incentive without solving it.
+Open research (§11.7).
+
+**Evaluator cartels.** Moving a worker's consensus score requires coordinating
+a κ-quantile (default: majority) of active evaluator stake, and clipping caps
+what any minority can do. A genuine stake majority controls scoring — exactly
+as in Bittensor. The stake is real KAS, and the attack devalues the
+marketplace it first had to buy into; but no pretense: stake majority equals
+scoring control.
+
+**The owner.** Bounded by parameter bounds, rate limits, the pre-boundary
+freeze window, the immutable token declaration, and — everywhere — no custody:
+the owner touches neither treasury, vaults, nor deposits. An owner can degrade
+or kill a marketplace; they cannot confiscate. Participants always hold
+script-guaranteed exits (unbond, deposit reclaim), which is the load-bearing
+protection.
+
+**Key theft.** A stolen hotkey can post weights and redirect the endpoint
+until the coldkey issues `HOTKEY_SWAP`; the TLS cert hash in `ENDPOINT` limits
+quiet gateway impersonation. A stolen coldkey loses principal — the unbond and
+deposit delays give a detection window, not recovery. The coldkey/hotkey split
+exists precisely to keep the online key low-value, and is ported deliberately.
+
+**Spam and fees.** Every message pays its Kaspa fee; rate limits and
+per-signer nonces bound Kernel work per identity; flooding the lane is just
+paying Kaspa's fee market. The 50-lanes-per-block cap matters only if more
+than 50 distinct lanes are active network-wide per block — monitored, §11.6.
+
+**Censorship.** Inclusion is permissionless PoW at 10 BPS: targeted exclusion
+requires sustained majority hashpower. This is strictly stronger footing than
+Subtensor's PoA, where the validator set *is* the potential censor.
+
+**The residual-trust ledger.** What KaspaDWM still asks users to trust, in
+full: (1) Kaspa consensus — PoW majority and 12 h finality; (2) the
+correctness of covenant/introspection opcodes that have been on mainnet for
+about a month, and of our own unaudited scripts (§9.7 — the Phase-1
+de-risking spike); (3) Drand liveness for scheme-1 weight privacy, with the
+deterministic in-lane fallback of §7.7; (4) at Levels 0–1, a named checkpoint
+quorum within the §7.4 bounds. Each item is scheduled to shrink — testnet
+drills and audits for (2), Level 2 for (4) — and none is hidden behind the
+word "decentralized."
 
 ---
 
@@ -733,8 +985,8 @@ linearly over 90 days → ~46.3 KAS released per epoch. Buyer revenue ≈ 0.
 | `pool(E)` | 46.3 KAS |
 | Owner share (18%) | 8.3 KAS (round-trips to the sponsoring owner) |
 | Infra share (2%) | 0.9 KAS → checkpoint set |
-| Worker pool (41% of remainder ≈ 40%) | ~18.5 KAS ∝ incentive |
-| Evaluator pool (~40%) | ~18.5 KAS ∝ dividends |
+| Worker pool (half the remainder ≈ 40%) | ~18.5 KAS ∝ incentive |
+| Evaluator pool (half the remainder ≈ 40%) | ~18.5 KAS ∝ dividends |
 | Chain overhead (commits + CKPT + SETTLE) | ~0.1 KAS (0.2%) |
 
 A median worker earns ~0.3 KAS/epoch ≈ 7 KAS/day (top-scored workers a multiple
@@ -840,6 +1092,12 @@ storage-plurality 1 to 2 — roughly **4× the KIP-9 storage-mass term of a plai
 UTXO** at the same value. Covenant UTXOs should be few and chunky (one treasury,
 one stream, one vault per staker), never a fan-out target.
 
+One protocol-wide rule adopted from the threat model (§7.6) applies to every
+construction below: each spend branch additionally asserts, via lane
+introspection, that the spending transaction carries the DWM lane id. Value
+facts thereby land in the same KIP-21-committed sequence as messages — one
+per-lane hash chain covers the Kernel's entire input stream.
+
 ### 9.2 Stake vault
 
 Purpose (§6.2): stake is real KAS the Kernel *observes*, with unbonding delay and
@@ -938,6 +1196,11 @@ funds only through the settlement gate.
 #   Level 2:    proof-gated spend (§9.5).
 #   Outputs: one covenant continuation carrying the residual pool, plus the
 #   payout fan-out (~80–100 outputs per chunk under mass limits; §8.6).
+
+# Branch C — rotate quorum (m-of-n of the current quorum)
+#   continuation with the same covenant id but a successor SPK carrying the
+#   new quorum keys (§7.4); the covenant id — the marketplace's identity —
+#   survives rotation.
 ```
 
 At Levels 0–1 the honest statement of the trust model is: **the script enforces
@@ -1085,12 +1348,17 @@ start immediately.
 1. **Kernel specification rigor.** The epoch math must be specified to the bit
    (fixed-point formats, saturation, explicit iteration order) with a reference
    implementation and cross-implementation conformance vectors.
-2. **Checkpoint quorum design.** How checkpoint nodes are selected/staked, what
-   posting cadence balances cost vs. auditability, and slashing for provably wrong
-   roots (a wrong root is objectively provable at Level 2).
-3. **Reorg handling.** Kernel state must roll back with VSPC reorgs up to finality
-   depth; settlement transactions should spend outputs that confirm the epoch's
-   inputs are final (12 h) or accept quantified reorg risk for faster payout.
+2. **Checkpoint quorum design.** Launch posture is decided (§7.4: quorum
+   declared at `MKT_CREATE` with named keys and n ≤ 15, finality-gated signing,
+   rotation via treasury branch C, infra eligibility tied to matching roots).
+   Open: the stake-weighted formation mechanism that eventually replaces
+   declared sets — how checkpoint operators bond stake attributable to the
+   checkpoint role, and the transition rule.
+3. **Reorg handling.** Resolved in design: Kernel state is a pure function of
+   the current selected chain (`spec/kernel.md` §2) and settlement is
+   finality-gated (§7.3). Remaining: engineering (snapshot/undo depth for 12 h
+   rollbacks; testnet reorg drills) and, at Level 2, script-enforced settlement
+   recency via the rolling anchor (§9.5).
 4. **Treasury covenant validation.** The constructions are sketched (§9); what
    remains is empirical: testnet execution of each spend path, real mass/budget
    numbers, Groth16 wrapping of the Kernel guest, and auditing — no audited
@@ -1111,5 +1379,6 @@ start immediately.
 
 ---
 
-*Next drafts: Kernel state-transition spec skeleton (state schema, apply()
-semantics, parameter registry) and the threat model section.*
+*v1.0 — ready for circulation to the Kaspa dev community. Normative
+companions: `spec/wire-format.md` and `spec/kernel.md` (v0.3, skeletons whose
+`TBD(P1)` items freeze in Phase 1).*

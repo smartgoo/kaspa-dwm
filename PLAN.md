@@ -41,9 +41,20 @@ Goal: a complete, reviewable whitepaper and the design decisions locked.
       hyperparameter table, canonical weights encoding, allocation Merkle root,
       6-step deterministic skip pipeline, size/fee budgets. mkt_id = treasury
       covenant id (chain-derived, no registry)
-- [ ] **Kernel state-transition spec skeleton** — state schema, apply() semantics,
-      atomicity/skip rules, explicit iteration orders, fixed-point formats
-      (I32F32/I64F64), epoch-boundary definition in DAA score
+- [x] **Kernel state-transition spec skeleton** — `spec/kernel.md` v0.1
+      (normative skeleton): determinism rules (fixed-point I32F32/I64F64,
+      explicit iteration orders, no wall clock); single total-order input
+      stream (epoch boundaries fire before the boundary block's txs; message +
+      value = one atomic event); full state schema incl. nonce table in
+      committed state and "KDWM/1/StateRoot" root; per-message apply/skip
+      rules for all 12 types (incl. pruning tie-breaks, deposit-UTXO-spent =
+      deregistration, unmatched treasury spends recorded as divergence facts);
+      12-step epoch pipeline (commit maturation → stake snapshot → mask →
+      permits → Yuma → split/accrue → bookkeeping, rounding dust rolls
+      forward); **normative parameter registry** (26 ids with units, defaults,
+      bounds, epoch-latching, rate limits) + Drand Quicknet pinned as the
+      protocol beacon — the two items wire-format.md delegated here. TBD(P1)
+      markers pin exact recurrences/vectors to the subtensor snapshot
 - [x] **Economics section in full** — v0.3 §8: pool composition, sponsor-stream
       credibility/finiteness, intra-pool split incl. new infra share (2% ref
       default funding checkpoint/archival nodes), role-by-role viability,
@@ -57,10 +68,46 @@ Goal: a complete, reviewable whitepaper and the design decisions locked.
       settle (Groth16-wrapped R0, rolling anchor for the 12 h look-back,
       payload-state treasury), registration lock-over-burn, §9.7 testnet
       validation list
-- [ ] **Threat model section** — expand §7: reorg handling, checkpoint quorum,
-      slashing, data availability, weight-copying inheritance
-- [ ] Review pass: consistency, terminology (worker/evaluator/marketplace), then
-      v1.0 tag
+- [x] **Threat model section** — v0.7 §7 restructured as trust + threat model:
+      §7.2 per-asset table (custodian, worst case, KAS bound); §7.3 reorgs —
+      DECIDED finality-gated settlement + self-penalizing CKPT timing
+      (divergence facts become unambiguous misbehavior evidence); §7.4 quorum —
+      exact powers/non-powers, value-at-risk ≈ one settlement cadence (sponsor
+      principal unreachable), rational-security perpetuity argument, launch
+      formation via MKT_CREATE-declared named keys, rotation branch C, L2
+      demotion to escape hatch; §7.5 slashing — provability table (CKPT
+      equivocation provable at L0 via OpCheckSigFromStack; wrong root at L2;
+      weights never slashable); §7.6 DA — NEW RULE: all covenant spends assert
+      the DWM lane id, whole input stream under one KIP-21 commitment; §7.7
+      beacon — NEW RULE: in-lane BEACON pulse messages make decryption fully
+      deterministic (halt ⇒ dropped commits + scheme-0 fallback, never a fork);
+      §7.8 inherited risks + residual-trust ledger
+- [x] **Propagate threat-model decisions into specs** — DONE (wire-format v0.2,
+      kernel v0.2): `BEACON` = 0x0D (wire §6.15: 56 B body, zero mkt_id,
+      any-key envelope, body self-authenticating vs pinned beacon key); kernel
+      §4.13 BEACON apply rule + global `pulses` map + `pulse_retention_daa` GC
+      constant; §4.7 round-vs-daa TBD replaced by "no pulse yet recorded";
+      §5.2 step 0 rewritten (mature iff pulse in-lane before boundary; window
+      expiry drops); lane-membership rule in §2 (incl. creations recognized
+      only in lane txs) — Kernel now has NO external input at all (§0.3);
+      finality-gated signing-policy notes in §4.9/§4.10; UTXO facts now §4.14
+      with treasury rotation-spend recognition (branch C, covenant id
+      preserved)
+- [x] **Review pass → whitepaper v1.0** (2026-07-29; specs → v0.3). Terminology
+      verified clean (miner/validator/subnet appear only as explicit Bittensor
+      analogs; no stray "DWP" in any doc). Fixes: epoch pipeline is
+      twelve-step (§5, was "eleven"); §5.1 allocation notes infra share taken
+      upstream too; ladder shorthand "L0–1/L2" spelled out as "Levels 0–1 /
+      Level 2" (avoids collision with the §3.1 layer diagram's L2 = Kernel);
+      §8.7 split label corrected ("half the remainder ≈ 40%", not "41%");
+      BEACON payload stated exactly (208 B); three stale "when the round
+      publishes" phrasings restated as in-lane pulse acceptance (whitepaper §4
+      ×2, wire §6.7); §4 now notes the full 13-type registry. Kernel
+      alignment: §4.9 checkpoint set = the §7.4 MKT_CREATE-declared quorum
+      (new `TBD(P1)`: declaration wire encoding — treasury SPK is P2SH, keys
+      unreadable until first spend); §5.2 step 10 referenced unregistered
+      `delegate_take_bp` → declared take capped by `delegate_take_max_bp`
+      (new `TBD(P1)`: take-declaration message)
 
 ### Open design decisions
 
@@ -77,8 +124,13 @@ Goal: a complete, reviewable whitepaper and the design decisions locked.
       stake-at-risk at Levels 0–1 with a small reputation-weighted checkpoint
       quorum (don't assume deep bonded capital pre-revenue); objective
       script-enforced slashing arrives with Level 2 proofs.
-- [?] **Settlement finality policy** — wait 12 h finality before SETTLE, or faster
-      payout with quantified reorg risk (parameter per marketplace?)
+- [x] **Settlement finality policy** — DECIDED (v0.7 §7.3): settlement is
+      finality-gated — SETTLE is signed/proven only once the settled range's
+      closing boundary block is ≥ finality depth (12 h) below virtual. The lag
+      is absorbed by the ≥1 KAS accrual batching; in exchange, allocation roots
+      are immutable at signing and any on-chain divergence is unambiguous
+      misbehavior evidence. Faster payout is off-protocol gateway credit, not a
+      protocol mode.
 - [x] **Hotkey/coldkey signature scheme details** — DECIDED (`spec/wire-format.md`
       §2): both keys are ordinary secp256k1 Schnorr (BIP-340), same as Kaspa
       addresses — no protocol-specific crypto. Rationale: OpCheckSigFromStack
@@ -181,15 +233,16 @@ Goal: proof-gated settlement; trustless end-to-end payouts.
       from public docs: PoW registration gutted, Rank/Trust removed, epoch-counter
       commit-reveal); decide which snapshot the Kernel pins to
 - [ ] Community/review: circulate whitepaper v1.0 to Kaspa dev community
-- [ ] Naming: "KaspaDWM" is a working title; also appears as "DWP" in repo name —
-      unify before publishing
+- [?] Naming: docs are unified on "KaspaDWM" (v1.0 review verified no "DWP"
+      anywhere in prose); the only remainder is the repo directory name
+      `kaspa-dwp` — renaming it (e.g. to `kaspa-dwm`) is the user's call
 
 ## Known risks
 
 | Risk | Notes / mitigation |
 |---|---|
 | Weight-copying (inherited) | Commit-reveal + liquid alpha port over; open research area |
-| Reorg vs settlement | Finality is 12 h; settlement policy decision `[?]` above |
+| Reorg vs settlement | Resolved: finality-gated settlement (§7.3); remaining engineering is 12 h rollback support + testnet reorg drills |
 | Data availability | 30 h pruning; requires archival indexers — verifiable via lane hash chain; funded via the infra share (§8.3) |
 | Lane congestion | 50 lanes/block global cap; single-lane design mitigates, monitor |
 | Kernel spec drift | Bit-exactness across implementations; conformance vectors are the defense |
